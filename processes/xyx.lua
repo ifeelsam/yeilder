@@ -522,53 +522,109 @@ end
     --     return totalVolumeUSD
     -- end
 
-    function estimate24hVolume(poolAddress, currentReserves, currentTimestamp)
-    local poolHistory = HISTORICAL_RESERVES[poolAddress]["history"]
-    
-    -- If there's no history, we can't calculate volume yet.
-    if not poolHistory or #poolHistory == 0 then
-        return 0
+   function timestamp_to_datetime(timestamp_ms)
+    local timestamp_s = timestamp_ms / 1000 -- Convert from milliseconds
+    -- The rest of your function is correct...
+    local seconds_in_day = 86400
+    local month_days = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
+    local function is_leap_year(year) return (year % 4 == 0 and year % 100 ~= 0) or (year % 400 == 0) end
+    local total_days = math.floor(timestamp_s / seconds_in_day)
+    local remaining_seconds = timestamp_s % seconds_in_day
+    local year = 1970
+    local days = total_days
+    while true do
+        local days_in_year = is_leap_year(year) and 366 or 365
+        if days >= days_in_year then
+            days = days - days_in_year; year = year + 1
+        else break end
+    end
+    local month = 1
+    for i = 1, 12 do
+        local days_in_month = month_days[i]
+        if i == 2 and is_leap_year(year) then days_in_month = 29 end
+        if days >= days_in_month then
+            days = days - days_in_month; month = month + 1
+        else break end
+    end
+    local day = days + 1
+    return {
+        year = year, month = month, day = day,
+        year_month_day = year * 10000 + month * 100 + day
+    }
+end
+
+-- =========================================================================
+-- The NEW self-managing estimate24hVolume function
+-- =========================================================================
+function estimate24hVolume(poolAddress, currentReserves, currentTimestamp)
+    -- Step 1: Initialize the structure if this is the first time seeing the pool
+    if not HISTORICAL_RESERVES[address] then
+        print("  - First time seeing pool. Initializing history structure for " .. address)
+        HISTORICAL_RESERVES[address] = {
+            history = {},
+            latest_reserve = {}
+        }
     end
 
-    -- 1. Define the 24-hour lookback period
-    local twentyFourHoursInMillis = 24 * 3600 * 1000
-    local targetTimestamp = currentTimestamp - twentyFourHoursInMillis
+    local poolHistory = HISTORICAL_RESERVES[address].history
+    local latestSnapshot = HISTORICAL_RESERVES[address].latest_reserve
+
+    -- Step 2: Handle End-of-Day Snapshot Logic
+    if latestSnapshot.timestamp then
+        local current_datetime = timestamp_to_datetime(currentTimestamp)
+        local latest_datetime = timestamp_to_datetime(latestSnapshot.timestamp)
+        
+        -- If the current day is newer than the latest snapshot's day, archive it
+        if current_datetime.year_month_day > latest_datetime.year_month_day then
+            print("  - New day detected. Archiving yesterday's final reserve data.")
+            table.insert(poolHistory, latestSnapshot)
+            
+            -- Keep the history pruned to 15 entries
+            if #poolHistory > 15 then
+                table.remove(poolHistory, 1) -- Remove the oldest entry
+            end
+        end
+    end
     
-    -- 2. Find the closest snapshot to 24 hours ago
+    -- Step 3: Find Yesterday's Data for Calculation
+    local today = timestamp_to_datetime(currentTimestamp)
+    local yesterday_timestamp = currentTimestamp - (24 * 3600 * 1000)
+    local yesterday = timestamp_to_datetime(yesterday_timestamp)
+    
     local historicalSnapshot = nil
-    -- Iterate backwards from the most recent entry to find the first one older than our target
     for i = #poolHistory, 1, -1 do
-        if poolHistory[i].timestamp <= targetTimestamp then
-            historicalSnapshot = poolHistory[i]
+        local snapshot = poolHistory[i]
+        local snapshot_datetime = timestamp_to_datetime(snapshot.timestamp)
+        if snapshot_datetime.year_month_day == yesterday.year_month_day then
+            historicalSnapshot = snapshot
             break
         end
     end
     
-    -- If no snapshot is old enough (e.g., process just started), we can't calculate 24h volume
-    if not historicalSnapshot then
-        return 0
-    end
-
-    local oldReserves = historicalSnapshot.reserves
-    local totalValueChange = 0
-    
-    -- 3. Calculate the total value change across ALL tokens in the pool
-    for tokenAddress, currentAmount in pairs(currentReserves) do
-        if oldReserves[tokenAddress] then
-            local reserveChange = math.abs(currentAmount - oldReserves[tokenAddress])
-            local humanReadableChange = reserveChange / (10^12)
-            local tokenPrice = TOKEN_PRICES[tokenAddress] or 0
-            totalValueChange = totalValueChange + (humanReadableChange * tokenPrice)
+    -- Step 4: Calculate Volume
+    local estimatedVolume = 0
+    if historicalSnapshot then
+        local oldReserves = historicalSnapshot.reserves
+        local totalValueChange = 0
+        for tokenAddress, currentAmount in pairs(currentReserves) do
+            if oldReserves[tokenAddress] then
+                local reserveChange = math.abs(currentAmount - oldReserves[tokenAddress])
+                local humanReadableChange = reserveChange / (10^12)
+                local tokenPrice = TOKEN_PRICES[tokenAddress] or 0
+                totalValueChange = totalValueChange + (humanReadableChange * tokenPrice)
+            end
         end
+        estimatedVolume = totalValueChange / 2
     end
     
-    -- 4. **CRITICAL FIX**: Divide by two to avoid double-counting the volume
-    -- The value of tokens going in is the same as the value of tokens going out.
-    local estimatedVolume = totalValueChange / 2
+    -- Step 5: **ALWAYS** update the latest_reserve with the current data
+    HISTORICAL_RESERVES[address].latest_reserve = {
+        reserves = currentReserves,
+        timestamp = currentTimestamp
+    }
     
     return estimatedVolume
 end
-
 
 
 
@@ -638,6 +694,91 @@ end
 --         tokenCount = #tokenDetails,
 --         tokens = tokenDetails,
 --         riskLevel = getBestPoolRiskLevel(pool)
+--     }
+-- end
+
+-- function timestamp_to_datetime(timestamp)
+--     local seconds_in_minute = 60
+--     local seconds_in_hour = 3600
+--     local seconds_in_day = 86400
+
+--     -- Days in months for non-leap year
+--     local month_days = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
+
+--     -- Leap year check
+--     local function is_leap_year(year)
+--         return (year % 4 == 0 and year % 100 ~= 0) or (year % 400 == 0)
+--     end
+
+--     -- Calculate total days since epoch and remaining seconds
+--     local total_days = math.floor(timestamp / seconds_in_day)
+--     local remaining_seconds = timestamp % seconds_in_day
+
+--     -- Calculate year
+--     local year = 1970
+--     local days = total_days
+
+--     while true do
+--         local days_in_year = is_leap_year(year) and 366 or 365
+--         if days >= days_in_year then
+--             days = days - days_in_year
+--             year = year + 1
+--         else
+--             break
+--         end
+--     end
+
+--     -- Calculate month
+--     local month = 1
+--     for i = 1, 12 do
+--         local days_in_month = month_days[i]
+--         if i == 2 and is_leap_year(year) then
+--             days_in_month = 29
+--         end
+        
+--         if days >= days_in_month then
+--             days = days - days_in_month
+--             month = month + 1
+--         else
+--             break
+--         end
+--     end
+
+--     local day = days + 1
+--     local hour = math.floor(remaining_seconds / seconds_in_hour)
+--     remaining_seconds = remaining_seconds % seconds_in_hour
+--     local minute = math.floor(remaining_seconds / seconds_in_minute)
+--     local second = remaining_seconds % seconds_in_minute
+
+--     -- Return structured table for easy calculations
+--     return {
+--         -- Basic components (integers for arithmetic)
+--         year = year,
+--         month = month,
+--         day = day,
+--         hour = hour,
+--         minute = minute,
+--         second = second,
+        
+--         -- Additional useful values for calculations
+--         timestamp = timestamp,
+--         total_days_since_epoch = total_days,
+--         day_of_year = total_days - math.floor((year - 1970) * 365.25) + 1,
+        
+--         -- Derived values for comparisons
+--         year_month = year * 100 + month,           -- 202508 for easy month comparison
+--         year_month_day = year * 10000 + month * 100 + day, -- 20250827 for date comparison
+--         time_minutes = hour * 60 + minute,         -- Total minutes since midnight
+--         time_seconds = hour * 3600 + minute * 60 + second, -- Total seconds since midnight
+        
+--         -- Week day (0 = Thursday, 1 = Friday, ... 6 = Wednesday, since epoch was Thursday)
+--         weekday = (total_days + 4) % 7,
+        
+--         -- Quarter
+--         quarter = math.ceil(month / 3),
+        
+--         -- Is leap year flag
+--         is_leap_year = is_leap_year(year)
 --     }
 -- end
 
@@ -889,10 +1030,6 @@ Handlers.add("cron", "cron", function(msg)
                 end
                 
 
-                 HISTORICAL_RESERVES[address]["latest_reserve"] = {
-                           reserves = currentReserves,
-                        timestamp = current_timestamp,
-                        }
 
 
                 poolData.volume24h = estimate24hVolume(address, currentReserves)
@@ -908,6 +1045,8 @@ Handlers.add("cron", "cron", function(msg)
 -- if #HISTORICAL_RESERVES[address] > 30 then
 --     table.remove(HISTORICAL_RESERVES[address], 1)  -- Remove oldest entry
 -- end
+
+
 
                 CRONDATAPOOL[dexName][address] = poolData
                 
@@ -938,4 +1077,6 @@ Handlers.add("cron", "cron", function(msg)
     
     print("CRON data collection completed for all token pairs")
 end)
+
+-- aPbLwv3daFtcPEgkH0lqgmcJQudaogBjHOOSTxNoyJY
 
